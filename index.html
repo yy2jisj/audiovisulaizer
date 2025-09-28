@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>3D Mesh Sphere Audio Visualizer</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body{height:100%;margin:0;background:#0b0f14;color:#e8f0fe;font-family:system-ui,Segoe UI,Arial,sans-serif}
+    /* Main menu overlay */
+    #menu{
+      position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+      background:radial-gradient(1200px 600px at 50% 50%,rgba(40,60,90,.55),rgba(5,8,12,.95) 60%);
+      text-align:center;z-index:50
+    }
+    #menu h1{margin:0 0 10px 0;font-weight:800;letter-spacing:.5px}
+    #menu p{opacity:.9;margin:0 0 22px 0}
+    #start{
+      cursor:pointer;border:0;border-radius:12px;padding:12px 20px;font-weight:700;
+      background:#22c55e;color:#0b0f14;box-shadow:0 10px 30px rgba(0,0,0,.35)
+    }
+    #start:active{transform:translateY(1px)}
+    /* Top UI */
+    #ui{
+      position:fixed;z-index:10;top:14px;left:14px;right:14px;display:none;gap:10px;align-items:center;flex-wrap:wrap;
+      background:rgba(10,14,20,.6);backdrop-filter:blur(6px);padding:10px 12px;border-radius:12px;
+      border:1px solid rgba(255,255,255,.08);box-shadow:0 6px 20px rgba(0,0,0,.2)
+    }
+    #file{color:#e8f0fe}
+    select,button,input,label{font:inherit}
+    #play{cursor:pointer;border:0;border-radius:10px;padding:8px 12px;background:#1a73e8;color:#fff;font-weight:600}
+    #play:disabled{opacity:.5;cursor:not-allowed}
+    #status{opacity:.8;font-size:.9rem;white-space:nowrap}
+    #app{position:fixed;inset:0;display:none}
+
+    /* Seek bar */
+    #seekWrap{display:flex;align-items:center;gap:8px;min-width:250px;flex:1}
+    #cur,#dur{font-variant-numeric:tabular-nums;opacity:.9}
+    #seek{
+      -webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:999px;background:rgba(255,255,255,.2);outline:none
+    }
+    #seek::-webkit-slider-thumb{
+      -webkit-appearance:none;appearance:none;width:14px;height:14px;border-radius:50%;background:#e8f0fe;border:1px solid rgba(0,0,0,.25)
+    }
+    #seek::-moz-range-thumb{
+      width:14px;height:14px;border-radius:50%;background:#e8f0fe;border:1px solid rgba(0,0,0,.25)
+    }
+    label{opacity:.95;white-space:nowrap}
+  </style>
+</head>
+<body>
+  <!-- Main Menu -->
+  <div id="menu">
+    <h1>3D Mesh Sphere Audio Visualizer</h1>
+    <p>Load your track, feel the bounce. Click Start to begin.</p>
+    <button id="start">Start</button>
+  </div>
+
+  <!-- Top Controls -->
+  <div id="ui">
+    <label for="file"><strong>Choose audio:</strong></label>
+    <input id="file" type="file" accept="audio/*" />
+    <button id="play" disabled>Play</button>
+
+    <label for="color"><strong>Color:</strong></label>
+    <select id="color">
+      <option value="blue" selected>Blue</option>
+      <option value="green">Green</option>
+      <option value="red">Red</option>
+      <option value="silver">Silver</option>
+    </select>
+
+    <div id="seekWrap" title="Drag to seek">
+      <span id="cur">0:00</span>
+      <input id="seek" type="range" min="0" max="0" step="0.01" value="0" />
+      <span id="dur">0:00</span>
+    </div>
+
+    <span id="status">Load a file to start.</span>
+  </div>
+
+  <!-- Canvas mount -->
+  <div id="app"></div>
+
+  <!-- Import map to resolve bare specifiers in three.js addons -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.161.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.161.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+    // ====== DOM refs ======
+    const app = document.getElementById("app");
+    const menu = document.getElementById("menu");
+    const startBtn = document.getElementById("start");
+    const fileInput = document.getElementById("file");
+    const playBtn = document.getElementById("play");
+    const statusEl = document.getElementById("status");
+    const colorSel = document.getElementById("color");
+    const seek = document.getElementById("seek");
+    const curEl = document.getElementById("cur");
+    const durEl = document.getElementById("dur");
+
+    // ====== Globals that are created after Start ======
+    let scene, camera, renderer, controls, sphere, mat, geom, posAttr, basePos, baseNorm, stars;
+    let started = false;
+
+    // ====== Audio ======
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    let audioCtx = null;
+    let analyser = null;
+    let mediaEl = null;
+    let mediaSrc = null;
+    let dataArray = null;
+    let smoothArray = null;
+    let objectURL = null;
+
+    // Vertex -> frequency-bin map
+    const MAP_DEN = 1024; // analyser.fftSize = 2048 -> 1024 bins
+    let freqIndexPerVertex = null;
+
+    // ====== UI helpers ======
+    const setStatus = (msg) => { statusEl.textContent = msg; };
+    const fmtTime = (s) => {
+      if (!isFinite(s)) return "0:00";
+      const m = Math.floor(s / 60);
+      const ss = Math.floor(s % 60);
+      return `${m}:${String(ss).padStart(2, "0")}`;
+    };
+
+    function ensureAudioContext(){
+      if (!audioCtx) audioCtx = new AudioCtx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+    }
+
+    // ====== Scene Setup (called on Start) ======
+    function initScene(){
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x0b0f14);
+      scene.fog = new THREE.Fog(0x0b0f14, 18, 38);
+
+      camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 100);
+      camera.position.set(0, 0.5, 6);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      app.appendChild(renderer.domElement);
+
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.05;
+
+      // Lights
+      const hemi = new THREE.HemisphereLight(0x78c8ff, 0x00121f, 0.8);
+      scene.add(hemi);
+      const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+      dir.position.set(4, 6, 2);
+      scene.add(dir);
+
+      // Sphere
+      const RADIUS = 1.8;
+      const SEG = 96;
+      geom = new THREE.SphereGeometry(RADIUS, SEG, SEG);
+      posAttr = geom.getAttribute("position");
+      const normAttr = geom.getAttribute("normal");
+      basePos = new Float32Array(posAttr.array);
+      baseNorm = new Float32Array(normAttr.array);
+
+      mat = new THREE.MeshStandardMaterial({
+        color: 0x33b5ff, metalness: 0.35, roughness: 0.3, wireframe: true
+      });
+      sphere = new THREE.Mesh(geom, mat);
+      scene.add(sphere);
+
+      // Color chooser
+      function applyColor(name){
+        if (name === "silver") {
+          mat.color.set(0xc0c0c0);
+          mat.metalness = 0.8;
+          mat.roughness = 0.2;
+        } else {
+          if (name === "green") mat.color.set(0x00d27a);
+          else if (name === "red") mat.color.set(0xff3b30);
+          else if (name === "blue") mat.color.set(0x33b5ff);
+          mat.metalness = 0.35;
+          mat.roughness = 0.3;
+        }
+      }
+      applyColor(colorSel.value);
+      colorSel.addEventListener("change", e => applyColor(e.target.value));
+
+      // Star field — increased to ~4000 white dots
+      const starsGeom = new THREE.BufferGeometry();
+      const starCount = 4000; // increased density
+      const starPos = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        const r = 35 * Math.pow(Math.random(), 0.7);
+        const theta = Math.random() * Math.PI;
+        const phi = Math.random() * Math.PI * 2;
+        const x = r * Math.sin(theta) * Math.cos(phi);
+        const y = r * Math.cos(theta) * (Math.random() > 0.5 ? 1 : -1);
+        const z = r * Math.sin(theta) * Math.sin(phi);
+        starPos.set([x,y,z], i*3);
+      }
+      starsGeom.setAttribute("position", new THREE.BufferAttribute(starPos, 3));
+      stars = new THREE.Points(
+        starsGeom,
+        new THREE.PointsMaterial({ color: 0xffffff, size: 0.05, sizeAttenuation: true, transparent:true, opacity:0.85 })
+      );
+      scene.add(stars);
+
+      // Map vertices to bins
+      freqIndexPerVertex = new Uint16Array(posAttr.count);
+      (function mapVerticesToBins(){
+        const v = new THREE.Vector3();
+        const sph = new THREE.Spherical();
+        for (let i = 0; i < posAttr.count; i++) {
+          v.fromArray(basePos, i*3);
+          sph.setFromVector3(v);
+          const u = sph.phi / (Math.PI * 2);
+          const w = sph.theta / Math.PI;
+          const t = u * 0.7 + w * 0.3;
+          const idx = Math.min(MAP_DEN - 1, Math.max(0, Math.floor(t * MAP_DEN)));
+          freqIndexPerVertex[i] = idx;
+        }
+      })();
+
+      // Resize
+      window.addEventListener("resize", onResize);
+      function onResize(){
+        if (!renderer || !camera) return;
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      }
+    }
+
+    // ====== Audio management ======
+    function cleanupAudio(){
+      try {
+        if (mediaEl) {
+          mediaEl.pause();
+          mediaEl.src = "";
+          mediaEl.load();
+        }
+        if (mediaSrc) mediaSrc.disconnect();
+        if (analyser) analyser.disconnect();
+        if (objectURL) URL.revokeObjectURL(objectURL);
+      } catch(_) {}
+      mediaEl = null;
+      mediaSrc = null;
+      analyser = null;
+      dataArray = null;
+      smoothArray = null;
+      objectURL = null;
+      playBtn.disabled = true;
+      playBtn.textContent = "Play";
+      seek.value = 0; seek.max = 0;
+      curEl.textContent = "0:00";
+      durEl.textContent = "0:00";
+    }
+
+    // ====== Start button ======
+    startBtn.addEventListener("click", () => {
+      if (started) return;
+      started = true;
+      ensureAudioContext();      // user gesture unlocks audio
+      initScene();               // build 3D
+      menu.style.display = "none";
+      document.getElementById("ui").style.display = "flex";
+      app.style.display = "block";
+      animate();                 // kick render loop
+    });
+
+    // ====== File load / seek / play-pause ======
+    fileInput.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+
+      cleanupAudio();
+      ensureAudioContext();
+
+      mediaEl = new Audio();
+      mediaEl.loop = true;
+      mediaEl.preload = "auto";
+      mediaEl.crossOrigin = "anonymous";
+
+      objectURL = URL.createObjectURL(file);
+      mediaEl.src = objectURL;
+
+      mediaSrc = audioCtx.createMediaElementSource(mediaEl);
+
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 2048;              // -> 1024 bins
+      analyser.smoothingTimeConstant = 0.7; // snappier
+      analyser.minDecibels = -100;
+      analyser.maxDecibels = -10;
+
+      mediaSrc.connect(analyser);
+      analyser.connect(audioCtx.destination);
+
+      dataArray = new Uint8Array(analyser.frequencyBinCount);
+      smoothArray = new Float32Array(analyser.frequencyBinCount);
+
+      mediaEl.addEventListener("loadedmetadata", () => {
+        const d = mediaEl.duration || 0;
+        seek.max = d;
+        durEl.textContent = fmtTime(d);
+        curEl.textContent = fmtTime(0);
+        seek.value = 0;
+      });
+      mediaEl.addEventListener("timeupdate", () => {
+        seek.value = mediaEl.currentTime || 0;
+        curEl.textContent = fmtTime(mediaEl.currentTime || 0);
+      });
+      mediaEl.addEventListener("durationchange", () => {
+        durEl.textContent = fmtTime(mediaEl.duration || 0);
+      });
+
+      playBtn.disabled = false;
+      setStatus(`Ready: ${file.name}`);
+      try {
+        await mediaEl.play();
+        playBtn.textContent = "Pause";
+        setStatus(`Playing: ${file.name}`);
+      } catch {
+        playBtn.textContent = "Play";
+      }
+    });
+
+    playBtn.addEventListener("click", async () => {
+      if (!mediaEl) return;
+      ensureAudioContext();
+      if (mediaEl.paused) {
+        await mediaEl.play();
+        playBtn.textContent = "Pause";
+        setStatus(`Playing`);
+      } else {
+        mediaEl.pause();
+        playBtn.textContent = "Play";
+        setStatus(`Paused`);
+      }
+    });
+
+    let isSeeking = false;
+    seek.addEventListener("pointerdown", () => { isSeeking = true; });
+    seek.addEventListener("pointerup", () => {
+      if (!mediaEl) return;
+      mediaEl.currentTime = seek.valueAsNumber;
+      isSeeking = false;
+    });
+    seek.addEventListener("input", () => {
+      curEl.textContent = fmtTime(seek.valueAsNumber);
+    });
+    seek.addEventListener("change", () => {
+      if (!mediaEl) return;
+      mediaEl.currentTime = seek.valueAsNumber;
+      isSeeking = false;
+    });
+
+    // ====== Animation (with stronger bounce) ======
+    const MAX_DISP = 1.2;       // bigger peaks
+    const LOCAL_GAIN = 0.95;    // local energy influence
+    const GLOBAL_GAIN = 0.50;   // global breathing influence
+
+    function animate() {
+      requestAnimationFrame(animate);
+      if (!renderer || !scene || !camera) return; // not started yet
+
+      sphere.rotation.y += 0.0035;
+      sphere.rotation.x += 0.0007;
+      stars.rotation.y -= 0.0006;
+
+      if (analyser && dataArray && smoothArray) {
+        analyser.getByteFrequencyData(dataArray);
+
+        // Smooth spectrum
+        for (let i = 0; i < dataArray.length; i++) {
+          smoothArray[i] = smoothArray[i] * 0.75 + dataArray[i] * 0.25;
+        }
+
+        // Global level
+        let sum = 0;
+        for (let i = 0; i < smoothArray.length; i++) sum += smoothArray[i];
+        const avg = sum / smoothArray.length;          // 0..255
+        const globalDisp = (avg / 255) * (MAX_DISP * GLOBAL_GAIN);
+
+        // Displace vertices with mirrored bins + global baseline
+        const pa = posAttr.array;
+        const na = baseNorm;
+        const bins = smoothArray.length;
+        const scale = bins / MAP_DEN;
+
+        for (let i = 0; i < posAttr.count; i++) {
+          let idx = Math.floor(freqIndexPerVertex[i] * scale);
+          if (idx < 0) idx = 0;
+          if (idx > bins - 1) idx = bins - 1;
+          const pair = bins - 1 - idx;
+
+          const ampLocal = ((smoothArray[idx] + smoothArray[pair]) * 0.5) / 255; // 0..1
+          const disp = globalDisp + ampLocal * (MAX_DISP * LOCAL_GAIN);
+
+          const j = i * 3;
+          pa[j  ] = basePos[j  ] + na[j  ] * disp;
+          pa[j+1] = basePos[j+1] + na[j+1] * disp;
+          pa[j+2] = basePos[j+2] + na[j+2] * disp;
+        }
+        posAttr.needsUpdate = true;
+
+        sphere.rotation.y += (avg / 255) * 0.012;
+      }
+
+      // keep seek UI smooth if timeupdate is sparse
+      if (mediaEl && !isSeeking) {
+        seek.value = mediaEl.currentTime || 0;
+        curEl.textContent = fmtTime(mediaEl.currentTime || 0);
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    // Resume audio on any user gesture if needed
+    ["click","pointerdown","keydown","touchstart"].forEach(evt =>
+      window.addEventListener(evt, () => {
+        if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+      }, { passive: true })
+    );
+  </script>
+</body>
+</html>
